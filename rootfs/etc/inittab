@@ -1,0 +1,5 @@
+::respawn:/sbin/exportd
+::respawn:/sbin/status-screen
+tty2::askfirst:-/bin/sh
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/unexport-all

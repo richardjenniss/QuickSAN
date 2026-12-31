@@ -1,0 +1,5 @@
+#!/bin/sh
+. /sbin/lib.sh
+killall exportd status-screen 2>/dev/null
+for f in /run/export/*; do [ -f "$f" ] && unexport "${f##*/}"; done
+sync

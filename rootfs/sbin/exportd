@@ -1,0 +1,170 @@
+#!/bin/sh
+# Every few seconds: load drivers for new hardware, start DHCP on new network
+# adapters, export new disks, and drop disks that were removed.
+. /sbin/lib.sh
+
+load_drivers() {
+  find /sys/devices -name modalias -exec cat {} + 2>/dev/null | grep -v ' ' | sort -u > /run/alias.now
+  [ -f /run/alias.old ] || echo - > /run/alias.old
+  grep -vxFf /run/alias.old /run/alias.now > /run/alias.new || return 1
+  xargs modprobe -qa < /run/alias.new 2>/dev/null
+  cat /run/alias.new >> /run/alias.old
+}
+
+scan_net() {
+  local p n c mac
+  for p in /sys/class/net/*; do
+    n=${p##*/}
+    [ -e "$p/device" ] && [ "$(cat "$p/type")" = 1 ] || continue
+    if ! [ -f /run/hostname ]; then
+      mac=$(tr -d : < "$p/address")
+      echo "iscsi-${mac#??????}" > /run/hostname
+      hostname "$(cat /run/hostname)"
+    fi
+    if ! [ -f "/run/net/$n" ] || ! kill -0 "$(cat "/run/net/$n")" 2>/dev/null; then
+      ip link set "$n" up
+      udhcpc -f -i "$n" -t 5 -T 2 -A 5 -s /sbin/dhcp-event -x "hostname:$(hostname)" >/dev/null 2>&1 &
+      echo $! > "/run/net/$n"
+    fi
+    # Cable plugged back in: ask for a fresh lease, it may be another network.
+    c=$(cat "$p/carrier" 2>/dev/null || echo 0)
+    [ "$(cat "/run/net/$n.link" 2>/dev/null)" = 0 ] && [ "$c" = 1 ] && kill -USR1 "$(cat "/run/net/$n")"
+    echo "$c" > "/run/net/$n.link"
+  done
+}
+
+# 0 = this disk holds our boot image, 1 = it does not, 2 = could not read it
+is_boot_image() {
+  local p v
+  for p in "/dev/$1" $(ls -d "/sys/block/$1/$1"* 2>/dev/null | sed 's,.*/,/dev/,'); do
+    # ISO 9660 volume name, for a stick written byte for byte
+    v=$(dd if="$p" bs=2048 skip=16 count=1 2>/dev/null | dd bs=1 skip=40 count=11 2>/dev/null)
+    [ "$v" = $LABEL ] && return 0
+  done
+  # A stick made by copying the files onto a FAT filesystem
+  v=$(findfs LABEL=$LABEL 2>/dev/null) && case ${v#/dev/} in "$1"*) return 0 ;; esac
+  dd if="/dev/$1" of=/dev/null bs=4096 count=16 2>/dev/null || return 2
+  return 1
+}
+
+is_removable() {
+  case $1 in mmcblk*) return 0 ;; esac
+  [ "$(cat "/sys/block/$1/removable")" = 1 ] && return 0
+  case $(readlink -f "/sys/block/$1") in */usb[0-9]*) return 0 ;; esac
+  return 1
+}
+
+disk_port() { # where a disk is attached; unlike "sda" this survives a reboot
+  readlink -f "/sys/block/$1/device" | tr / '\n' | awk -F: '
+    /^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+\.[0-9a-f]$/ {pci=$2 "." $3; rest=""; next}
+    /^ata[0-9]+$/ || /^[0-9]+-[0-9.]+$/ {rest=rest "-" $0; next}
+    /^[0-9]+:[0-9]+:[0-9]+:[0-9]+$/ {rest=rest "-" $2 "." $3 "." $4}
+    END {print pci rest}'
+}
+
+disk_id() { # stable "model-serial" name for a disk
+  local d=/sys/block/$1 s m p
+  m=$(cat "$d/device/model" 2>/dev/null || cat "$d/device/name" 2>/dev/null)
+  s=$(cat "$d/serial" 2>/dev/null || cat "$d/device/serial" 2>/dev/null)
+  [ -n "$s" ] || s=$(dd if="$d/device/vpd_pg80" bs=1 skip=4 2>/dev/null | tr -d '\0')
+  if [ -z "$(echo "$s" | tr -cd 1-9A-Za-z)" ]; then
+    p=$(readlink -f "$d/device")
+    while [ -n "$p" ] && [ -z "$s" ]; do
+      [ -f "$p/idVendor" ] && { s=$(cat "$p/serial" 2>/dev/null); break; }
+      p=${p%/*}
+    done
+  fi
+  [ -n "$(echo "$s" | tr -cd 1-9A-Za-z)" ] || s=$(cat "$d/wwid" "$d/device/wwid" 2>/dev/null | head -n 1)
+  # Nothing unique on the disk itself: use this machine plus the port it is on.
+  [ -n "$(echo "$s" | tr -cd 1-9A-Za-z)" ] || s="$(hostname)-$(disk_port "$1")"
+  case $1 in nvme*n1) ;; nvme*) s="$s-n${1##*n}" ;; esac
+  echo "$m $s" | tr 'A-Z_ ' 'a-z--' | tr -cd 'a-z0-9.\n-' | sed 's/--*/-/g; s/^-//; s/-$//' | cut -c1-150
+}
+
+export_disk() { # $1 = disk, $2 = its sequence number
+  local n=$1 id iqn ro=0 opt dev t chap
+  id=$(disk_id "$n"); iqn=$IQN:$id
+  # Two paths to one disk, or cloned serials: keep both reachable.
+  [ -d "$CFG/iscsi/$iqn" ] && { id=$id-$(disk_port "$n"); iqn=$IQN:$id; }
+  dev=$CFG/core/iblock_0/$n; t=$CFG/iscsi/$iqn/tpgt_1
+  { [ "$(cat "/sys/block/$n/ro")" = 1 ] || [ "$(karg iscsi_ro)" = 1 ]; } && ro=1
+  echo "$iqn $2 $(cat "/sys/block/$n/size") $ro" > "/run/export/$n"
+  opt=udev_path=/dev/$n; [ $ro = 1 ] && opt=$opt,readonly=1
+  (
+    set -e
+    mkdir -p "$dev"
+    echo "$opt" > "$dev/control"
+    echo "/dev/$n" > "$dev/udev_path"
+    echo 1 > "$dev/enable"
+    echo "$id" | md5sum | cut -c1-32 > "$dev/wwn/vpd_unit_serial"
+    m=$(cat "/sys/block/$n/device/model" 2>/dev/null | tr -cd 'A-Za-z0-9 ._-' | cut -c1-16)
+    [ -z "$m" ] || printf %s "$m" > "$dev/wwn/product_id" || true
+    mkdir -p "$CFG/iscsi" "$CFG/iscsi/$iqn" "$t"
+    mkdir "$t/lun/lun_0"
+    ln -s "$dev" "$t/lun/lun_0/disk"
+    echo 1 > "$t/attrib/generate_node_acls"
+    echo 1 > "$t/attrib/cache_dynamic_acls"
+    echo $ro > "$t/attrib/demo_mode_write_protect"
+    if chap=$(karg iscsi_chap); then
+      # No newline: the kernel would keep it as part of the name or password.
+      printf %s "${chap%%:*}" > "$t/auth/userid"
+      printf %s "${chap#*:}" > "$t/auth/password"
+      echo 1 > "$t/attrib/authentication"
+    else
+      echo 0 > "$t/attrib/authentication"
+    fi
+    mkdir "$t/np/0.0.0.0:3260"
+    echo 1 > "$t/enable"
+  ) 2>/run/export.err
+  [ $? = 0 ] && { rm -f "/run/skip/$n"; return; }
+  unexport "$n"
+  echo "export failed: $(tail -n 1 /run/export.err)" > "/run/skip/$n"
+}
+
+scan_disks() {
+  local f p n seq old x
+  for f in /run/export/* /run/skip/*; do
+    n=${f##*/}; [ -f "$f" ] || continue
+    case $f in
+      /run/export/*)
+        read -r x old x < "$f"
+        [ "$(cat "/sys/block/$n/diskseq" 2>/dev/null)" = "$old" ] || unexport "$n" ;;
+      *) [ -e "/sys/block/$n" ] || rm -f "$f" ;;
+    esac
+  done
+  # First look for the boot stick among all disks, only then export.
+  local todo=
+  for p in /sys/block/*; do
+    n=${p##*/}
+    case $n in loop*|ram*|zram*|fd*|md*|dm-*|nbd*|mtdblock*|*boot[0-9]|*rpmb) continue ;; esac
+    [ "$(cat "$p/hidden" 2>/dev/null)" = 1 ] && continue
+    [ "$(cat "$p/size")" -gt 0 ] && [ -b "/dev/$n" ] || continue
+    [ -f "/run/export/$n" ] && continue
+    seq=$(cat "$p/diskseq")
+    if [ "$(cat "/run/checked.$n" 2>/dev/null)" != "$seq" ]; then
+      is_boot_image "$n"
+      case $? in
+        0) echo "boot media" > "/run/skip/$n"; : > /run/bootmedia; continue ;;
+        2) case $n in sr*) continue ;; esac # drive without a disc
+          echo "cannot be read" > "/run/skip/$n"; continue ;;
+      esac
+      echo "$seq" > "/run/checked.$n"
+    fi
+    case $n in sr*) continue ;; esac
+    todo="$todo $n"
+  done
+  for n in $todo; do
+    # Booted from a stick that has not been seen: never guess which one it is.
+    if [ "$(karg iscsi_boot)" = media ] && ! [ -f /run/bootmedia ] && is_removable "$n"; then
+      echo "held back" > "/run/skip/$n"; continue
+    fi
+    export_disk "$n" "$(cat "/sys/block/$n/diskseq")"
+  done
+}
+
+while :; do
+  while load_drivers; do sleep 1; done
+  scan_net
+  scan_disks
+  sleep 3
+done

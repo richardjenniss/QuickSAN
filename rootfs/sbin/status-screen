@@ -1,0 +1,64 @@
+#!/bin/sh
+# Shows addresses and exported disks on the screen (and serial console).
+. /sbin/lib.sh
+
+human() { # 512-byte sectors to a disk-label size
+  awk -v s="$1" 'BEGIN{b=s*512;split("B KB MB GB TB PB",u);i=1;while(b>=1000&&i<6){b/=1000;i++}printf(b<10&&i>1?"%.1f%s":"%.0f%s",b,u[i])}'
+}
+
+draw() { # $1 = how many disk lines fit
+  local p n a any= iqn seq size ro c=0 total skip
+  echo "iSCSI DISK EXPORT   $(hostname)   (Debian, running from RAM)"
+  echo
+  for p in /sys/class/net/*; do
+    n=${p##*/}; [ -e "$p/device" ] && [ "$(cat "$p/type")" = 1 ] || continue
+    any=1
+    a=$(ip -4 addr show dev "$n" | awk '$1=="inet"{print $2; exit}')
+    if [ -z "$a" ]; then
+      [ "$(cat "$p/carrier" 2>/dev/null)" = 1 ] && a="waiting for DHCP" || a="no cable"
+    fi
+    printf '  IP address: %-20s %s  %s\n' "$a" "$n" "$(cat "$p/address")"
+  done
+  [ -n "$any" ] || echo "  No network adapter found"
+  echo
+  total=$(ls /run/export | wc -l)
+  echo "$total disk(s) exported on port 3260"
+  for p in /run/export/*; do
+    [ -f "$p" ] || continue
+    c=$((c + 1)); [ $c -gt "$1" ] && { echo "  ... and $((total - $1)) more"; break; }
+    read -r iqn seq size ro < "$p"
+    [ "$ro" = 1 ] && ro=" (read-only)" || ro=
+    printf '  %-8s %6s  %s%s\n' "${p##*/}" "$(human "$size")" "$iqn" "$ro"
+  done
+  for p in /run/skip/*; do
+    [ -f "$p" ] && echo "  ${p##*/}: not exported, $(cat "$p")"
+  done
+  echo
+  if grep -q "held back" /run/skip/* 2>/dev/null; then
+    echo "The boot USB drive has not been seen, so removable disks are held back."
+    echo "Plug the boot drive in again for a few seconds to release them."
+  elif [ "$(karg iscsi_boot)" = media ]; then
+    if [ -f /run/bootmedia ]; then echo "The boot USB drive is no longer needed. You can unplug it."
+    else echo "Looking for the boot USB drive. Leave it plugged in for now."; fi
+  fi
+  if karg iscsi_chap >/dev/null; then echo "Login (CHAP) is required to connect."
+  elif [ "$(karg iscsi_ro)" = 1 ]; then echo "No login needed. Disks are read-only."
+  else echo "WARNING: no login needed. Anyone on this network can change these disks."; fi
+  echo "Ctrl+Alt+Del restarts. Alt+F2 opens a shell."
+}
+
+old= tick=0
+while :; do
+  rows=$(stty size < /dev/tty1 2>/dev/null | cut -d' ' -f1); [ "${rows:-0}" -ge 25 ] || rows=25
+  new=$(draw $((rows - 15)))
+  if [ "$new" != "$old" ] || [ $tick -ge 20 ]; then
+    [ "$new" != "$old" ] && s=1 || s=0
+    for t in tty1 $(tr ' ' '\n' < /sys/class/tty/console/active | grep -v '^tty[0-9]'); do
+      # Serial lines get only changes, so that a log of them stays readable.
+      [ "$t" = tty1 ] || [ $s = 1 ] || continue
+      printf '\033[2J\033[H%s\n' "$new" | timeout 5 dd of="/dev/$t" 2>/dev/null
+    done
+    old=$new tick=0
+  fi
+  tick=$((tick + 1)); sleep 1
+done

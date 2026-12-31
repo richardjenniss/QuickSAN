@@ -1,0 +1,15 @@
+#!/bin/sh
+# First process. The whole system is this RAM image; no disk is ever mounted.
+export PATH=/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /run/net /run/export /run/skip /var/target/pr /var/target/alua /etc/target
+dmesg -n 1
+echo 0 > /sys/module/kernel/parameters/consoleblank 2>/dev/null
+echo 1 > /proc/sys/net/ipv4/conf/all/arp_ignore
+echo 2 > /proc/sys/net/ipv4/conf/all/arp_announce
+ip link set lo up
+modprobe -a target_core_mod target_core_iblock iscsi_target_mod
+mount -t configfs configfs /sys/kernel/config
+exec /sbin/init
